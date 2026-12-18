@@ -6,11 +6,12 @@ import hashlib
 import json
 import shutil
 import subprocess
+import time
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
-from typing import Any, Mapping, Optional, Sequence
+from typing import Any, Callable, Mapping, Optional, Sequence
 
 import hydra
 import numpy as np
@@ -73,6 +74,9 @@ class GenerationConfig:
     weights: str = "auto"
     resume: bool = True
     clean_output_dir: bool = False
+    precision: str = "fp32"
+    batched_cfg: bool = False
+    log_progress: bool = False
 
 
 def build_uniform_labels(num_samples: int, num_classes: int = 1000) -> torch.Tensor:
@@ -143,6 +147,8 @@ def generate_latents(
     seed: int,
     device: torch.device,
     solver: Optional[LatentODESolver] = None,
+    precision: str = "fp32",
+    batched_cfg: bool = False,
 ) -> torch.Tensor:
     """Generate a latent batch using endpoint-excluded ODE integration.
 
@@ -175,6 +181,8 @@ def generate_latents(
         latent_shape=list(latent_shape),
         device=str(device),
         solver=solver,
+        precision=precision,
+        batched_cfg=batched_cfg,
     )
     return sampler.generate_impl(
         noise,
@@ -192,6 +200,9 @@ def generate_imagenet_samples(
     model_config: Optional[Mapping[str, Any]] = None,
     vae_config: Optional[Mapping[str, Any]] = None,
     device: Optional[torch.device] = None,
+    on_batch_complete: Optional[
+        Callable[[list[int], int, int], Optional[bool]]
+    ] = None,
 ) -> dict[str, Any]:
     """Generate ImageNet eval PNGs and sidecar metadata.
 
@@ -246,6 +257,9 @@ def generate_imagenet_samples(
             f"{names}. Use clean_output_dir=true or choose a new output_dir."
         )
 
+    gen_start = time.perf_counter()
+    generated_this_run = 0
+    stopped_early = False
     for start in range(0, cfg.num_samples, cfg.batch_size):
         batch_indices = list(range(start, min(start + cfg.batch_size, cfg.num_samples)))
         missing = [
@@ -269,11 +283,31 @@ def generate_imagenet_samples(
             seed=cfg.seed,
             device=device,
             solver=cfg.solver,
+            precision=cfg.precision,
+            batched_cfg=cfg.batched_cfg,
         )
         images = vae.decode(latents).detach().cpu()
         _save_image_batch(
             images, [_sample_path(output_dir, idx) for idx in missing], cfg
         )
+        generated_this_run += len(missing)
+        done = min(start + cfg.batch_size, cfg.num_samples)
+        if cfg.log_progress:
+            elapsed = max(time.perf_counter() - gen_start, 1e-6)
+            remaining = cfg.num_samples - done
+            rate = generated_this_run / elapsed
+            eta_min = (remaining / rate) / 60.0 if rate > 0 else 0.0
+            print(
+                f"[eval] {done}/{cfg.num_samples} "
+                f"({100.0 * done / cfg.num_samples:.1f}%) | "
+                f"{rate:.2f} img/s | ETA {eta_min:.1f} min",
+                flush=True,
+            )
+        if on_batch_complete is not None:
+            should_continue = on_batch_complete(missing, done, cfg.num_samples)
+            if should_continue is False:
+                stopped_early = True
+                break
 
     valid_count = sum(
         is_valid_png(_sample_path(output_dir, idx), cfg.image_size)
@@ -281,11 +315,13 @@ def generate_imagenet_samples(
     )
     metadata["complete"] = valid_count == cfg.num_samples
     metadata["num_valid_pngs"] = int(valid_count)
+    if stopped_early:
+        metadata["stopped_early"] = True
     if valid_count == cfg.num_samples and cfg.grid_path is not None:
         metadata["grid"] = _write_sample_grid(output_dir, cfg)
     metadata["completed_at"] = _utc_now()
     _write_yaml(output_dir / "metadata.yaml", metadata)
-    if valid_count != cfg.num_samples:
+    if valid_count != cfg.num_samples and not stopped_early:
         raise RuntimeError(
             f"Expected {cfg.num_samples} valid PNGs, found {valid_count} in {output_dir}"
         )
@@ -671,7 +707,7 @@ def _generation_critical_config(
     vae_config: Optional[Mapping[str, Any]],
     vae: Any,
 ) -> dict[str, Any]:
-    return {
+    critical = {
         "checkpoint": _checkpoint_identity(checkpoint_info, cfg.checkpoint),
         "checkpoint_sha256": (
             checkpoint_info.sha256 if checkpoint_info is not None else None
@@ -697,6 +733,9 @@ def _generation_critical_config(
         "sampler": f"endpoint_excluded_{_solver_name(cfg.solver)}",
         "image_format": "png_uint8_rgb",
     }
+    if str(cfg.precision).lower() not in ("fp32", "float32"):
+        critical["precision"] = str(cfg.precision).lower()
+    return critical
 
 
 def _checkpoint_identity(
@@ -890,6 +929,9 @@ def _generation_config_from_hydra(eval_cfg: Any) -> GenerationConfig:
         weights=str(_cfg_get(eval_cfg, "weights", "auto")),
         resume=bool(_cfg_get(eval_cfg, "generation.resume", True)),
         clean_output_dir=bool(_cfg_get(eval_cfg, "generation.clean_output_dir", False)),
+        precision=str(_cfg_get(eval_cfg, "generation.precision", "fp32")),
+        batched_cfg=bool(_cfg_get(eval_cfg, "generation.batched_cfg", False)),
+        log_progress=bool(_cfg_get(eval_cfg, "generation.log_progress", False)),
     )
 
 

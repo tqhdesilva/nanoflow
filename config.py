@@ -372,6 +372,9 @@ class ImageNetEvalGenerationConfig:
     image_size: int = 256
     resume: bool = True
     clean_output_dir: bool = False
+    precision: str = "fp32"
+    batched_cfg: bool = False
+    log_progress: bool = False
 
 
 @dataclass

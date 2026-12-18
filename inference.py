@@ -18,6 +18,18 @@ from callbacks import make_run_dir
 from ode_solvers import EulerSolver, LatentODESolver
 
 
+def _amp_dtype(precision: str) -> Optional[torch.dtype]:
+    """Resolve an inference precision name to an autocast dtype, or None for fp32."""
+    key = str(precision).lower()
+    if key in ("fp32", "float32"):
+        return None
+    if key in ("bf16", "bfloat16"):
+        return torch.bfloat16
+    if key in ("fp16", "float16"):
+        return torch.float16
+    raise ValueError(f"Unsupported precision {precision!r}; expected fp32, bf16, or fp16")
+
+
 class FlowSampler:
     """Flow-matching trajectory sampler. Distinct from torch.utils.data.Sampler."""
 
@@ -29,6 +41,8 @@ class FlowSampler:
         device: str = "cpu",
         checkpoint: Optional[str] = None,
         solver: Optional[LatentODESolver] = None,
+        precision: str = "fp32",
+        batched_cfg: bool = False,
     ):
         self.device = torch.device(device)
         self.module = model.to(self.device)
@@ -43,6 +57,9 @@ class FlowSampler:
         self.num_steps = num_steps
         self.latent_shape = latent_shape
         self.solver = solver or EulerSolver()
+        self.precision = str(precision).lower()
+        self._amp_dtype = _amp_dtype(self.precision)
+        self.batched_cfg = bool(batched_cfg)
 
     def sample_labels(self, n_samples: int, class_sampler=None) -> Optional[Tensor]:
         if class_sampler is not None:
@@ -65,20 +82,39 @@ class FlowSampler:
         labels = labels.to(self.device) if labels is not None else None
         xt = noise
         dt = 1.0 / self.num_steps
+        amp_dtype = self._amp_dtype
+
+        def _forward(*args) -> Tensor:
+            if amp_dtype is None:
+                return self.module(*args)
+            with torch.amp.autocast(device_type=self.device.type, dtype=amp_dtype):
+                return self.module(*args).to(xt.dtype)
+
         if labels is None:
 
             def velocity_fn(x: Tensor, t: Tensor) -> Tensor:
-                return self.module(x, t.expand(x.size(0)))
+                return _forward(x, t.expand(x.size(0)))
 
         else:
+            null_labels = (
+                torch.full_like(labels, self.module.null_token)
+                if guidance_scale != 1.0
+                else None
+            )
 
             def velocity_fn(x: Tensor, t: Tensor) -> Tensor:
-                t_batch = t.expand(x.size(0))
                 if guidance_scale == 1.0:
-                    return self.module(x, t_batch, labels)
-                null_labels = torch.full_like(labels, self.module.null_token)
-                v_cond = self.module(x, t_batch, labels)
-                v_uncond = self.module(x, t_batch, null_labels)
+                    return _forward(x, t.expand(x.size(0)), labels)
+                assert null_labels is not None
+                if self.batched_cfg:
+                    x_cat = torch.cat([x, x], dim=0)
+                    t_cat = t.expand(x_cat.size(0))
+                    y_cat = torch.cat([labels, null_labels], dim=0)
+                    v_cond, v_uncond = _forward(x_cat, t_cat, y_cat).chunk(2, dim=0)
+                else:
+                    t_batch = t.expand(x.size(0))
+                    v_cond = _forward(x, t_batch, labels)
+                    v_uncond = _forward(x, t_batch, null_labels)
                 return v_uncond + guidance_scale * (v_cond - v_uncond)
 
         steps = torch.arange(self.num_steps, device=self.device, dtype=xt.dtype)
